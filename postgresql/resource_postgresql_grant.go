@@ -3,6 +3,7 @@ package postgresql
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -787,15 +788,41 @@ func grantRolePrivileges(txn *sql.Tx, d *schema.ResourceData) error {
 	return err
 }
 
+// SQLSTATE codes meaning the REVOKE target no longer exists, so the privilege
+// is already gone and the revoke can be treated as a no-op.
+var revokeObjectMissingCodes = map[pq.ErrorCode]bool{
+	"42P01": true, // undefined_table (table, view, sequence, materialized view)
+	"42883": true, // undefined_function (function, procedure)
+	"42704": true, // undefined_object (foreign data wrapper, foreign server, type)
+}
+
 func revokeRolePrivileges(txn *sql.Tx, d *schema.ResourceData) error {
 	query := createRevokeQuery(d)
 	log.Printf("[DEBUG] revokeRolePrivileges: %s", query)
 	if len(query) == 0 {
-		// Query is empty, don't run anything
 		return nil
 	}
+
+	// Savepoint so a revoke against a dropped object can be rolled back without
+	// aborting the surrounding transaction (which also carries the GRANT).
+	if _, err := txn.Exec("SAVEPOINT before_revoke"); err != nil {
+		return fmt.Errorf("could not create savepoint before revoke: %w", err)
+	}
+
 	if _, err := txn.Exec(query); err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && revokeObjectMissingCodes[pqErr.Code] {
+			log.Printf("[WARN] skipping revoke, target object no longer exists: %v", err)
+			if _, rbErr := txn.Exec("ROLLBACK TO SAVEPOINT before_revoke"); rbErr != nil {
+				return fmt.Errorf("could not roll back to savepoint after missing revoke object: %w", rbErr)
+			}
+			return nil
+		}
 		return fmt.Errorf("could not execute revoke query: %w", err)
+	}
+
+	if _, err := txn.Exec("RELEASE SAVEPOINT before_revoke"); err != nil {
+		return fmt.Errorf("could not release savepoint after revoke: %w", err)
 	}
 	return nil
 }

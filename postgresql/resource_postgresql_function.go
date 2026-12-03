@@ -8,24 +8,32 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 	"github.com/lib/pq"
 )
 
 const (
-	funcNameAttr        = "name"
-	funcSchemaAttr      = "schema"
-	funcBodyAttr        = "body"
-	funcArgAttr         = "arg"
-	funcLanguageAttr    = "language"
-	funcReturnsAttr     = "returns"
-	funcDropCascadeAttr = "drop_cascade"
-	funcDatabaseAttr    = "database"
-	funcReplaceAttr     = "replace"
+	funcNameAttr            = "name"
+	funcSchemaAttr          = "schema"
+	funcBodyAttr            = "body"
+	funcArgAttr             = "arg"
+	funcLanguageAttr        = "language"
+	funcReturnsAttr         = "returns"
+	funcDropCascadeAttr     = "drop_cascade"
+	funcDatabaseAttr        = "database"
+	funcParallelAttr        = "parallel"
+	funcSecurityDefinerAttr = "security_definer"
+	funcStrictAttr          = "strict"
+	funcVolatilityAttr      = "volatility"
+	funcReplaceAttr         = "replace"
 
 	funcArgTypeAttr    = "type"
 	funcArgNameAttr    = "name"
 	funcArgModeAttr    = "mode"
 	funcArgDefaultAttr = "default"
+
+	defaultFunctionVolatility = "VOLATILE"
+	defaultFunctionParallel   = "UNSAFE"
 )
 
 func resourcePostgreSQLFunction() *schema.Resource {
@@ -101,7 +109,7 @@ func resourcePostgreSQLFunction() *schema.Resource {
 				Optional:    true,
 				ForceNew:    true,
 				Default:     "plpgsql",
-				Description: "Language of theof the function. One of: internal, sql, c, plpgsql",
+				Description: "Language of the function. One of: internal, sql, c, plpgsql",
 
 				DiffSuppressFunc: defaultDiffSuppressFunc,
 			},
@@ -122,7 +130,7 @@ func resourcePostgreSQLFunction() *schema.Resource {
 				DiffSuppressFunc: func(k, old, new string, d *schema.ResourceData) bool {
 					return normalizeFunctionBody(new) == old
 				},
-				StateFunc: func(val interface{}) string {
+				StateFunc: func(val any) string {
 					return normalizeFunctionBody(val.(string))
 				},
 			},
@@ -131,6 +139,34 @@ func resourcePostgreSQLFunction() *schema.Resource {
 				Description: "Automatically drop objects that depend on the function (such as operators or triggers), and in turn all objects that depend on those objects.",
 				Optional:    true,
 				Default:     false,
+			},
+			funcParallelAttr: {
+				Type:             schema.TypeString,
+				Description:      "If the function can be executed in parallel for a single query execution. One of: UNSAFE, RESTRICTED, SAFE",
+				Optional:         true,
+				Default:          defaultFunctionParallel,
+				DiffSuppressFunc: defaultDiffSuppressFunc,
+				ValidateFunc:     validation.StringInSlice([]string{"UNSAFE", "RESTRICTED", "SAFE"}, false),
+			},
+			funcSecurityDefinerAttr: {
+				Type:        schema.TypeBool,
+				Description: "If the function should execute with the permissions of the function owner instead of the permissions of the caller.",
+				Optional:    true,
+				Default:     false,
+			},
+			funcStrictAttr: {
+				Type:        schema.TypeBool,
+				Description: "If the function should always return NULL if any of it's inputs is NULL.",
+				Optional:    true,
+				Default:     false,
+			},
+			funcVolatilityAttr: {
+				Type:             schema.TypeString,
+				Description:      "Volatility of the function. One of: VOLATILE, STABLE, IMMUTABLE.",
+				Optional:         true,
+				Default:          defaultFunctionVolatility,
+				DiffSuppressFunc: defaultDiffSuppressFunc,
+				ValidateFunc:     validation.StringInSlice([]string{"VOLATILE", "STABLE", "IMMUTABLE"}, false),
 			},
 			funcDatabaseAttr: {
 				Type:        schema.TypeString,
@@ -250,7 +286,7 @@ func resourcePostgreSQLFunctionReadImpl(db *DBConnection, d *schema.ResourceData
 		d.SetId("")
 		return nil
 	case err != nil:
-		return fmt.Errorf("Error reading function: %w", err)
+		return fmt.Errorf("error reading function: %w", err)
 	}
 
 	if err := txn.Commit(); err != nil {
@@ -264,10 +300,10 @@ func resourcePostgreSQLFunctionReadImpl(db *DBConnection, d *schema.ResourceData
 		return err
 	}
 
-	var args []map[string]interface{}
+	var args []map[string]any
 
 	for _, a := range pgFunction.Args {
-		args = append(args, map[string]interface{}{
+		args = append(args, map[string]any{
 			funcArgTypeAttr:    a.Type,
 			funcArgNameAttr:    a.Name,
 			funcArgModeAttr:    a.Mode,
@@ -281,6 +317,10 @@ func resourcePostgreSQLFunctionReadImpl(db *DBConnection, d *schema.ResourceData
 	d.Set(funcLanguageAttr, pgFunction.Language)
 	d.Set(funcReturnsAttr, pgFunction.Returns)
 	d.Set(funcBodyAttr, pgFunction.Body)
+	d.Set(funcSecurityDefinerAttr, pgFunction.SecurityDefiner)
+	d.Set(funcStrictAttr, pgFunction.Strict)
+	d.Set(funcParallelAttr, pgFunction.Parallel)
+	d.Set(funcVolatilityAttr, pgFunction.Volatility)
 	d.Set(funcArgAttr, args)
 
 	d.SetId(functionId)
@@ -392,6 +432,18 @@ func createFunction(db *DBConnection, d *schema.ResourceData, replace bool) erro
 
 	fmt.Fprint(b, "\nRETURNS ", pgFunction.Returns)
 	fmt.Fprint(b, "\nLANGUAGE ", pgFunction.Language)
+	if pgFunction.Volatility != defaultFunctionVolatility {
+		fmt.Fprint(b, "\n", pgFunction.Volatility)
+	}
+	if pgFunction.SecurityDefiner {
+		fmt.Fprint(b, "\nSECURITY DEFINER")
+	}
+	if pgFunction.Parallel != defaultFunctionParallel {
+		fmt.Fprint(b, "\nPARALLEL ", pgFunction.Parallel)
+	}
+	if pgFunction.Strict {
+		fmt.Fprint(b, "\nSTRICT")
+	}
 
 	fmt.Fprint(b, "\nAS $function$", pgFunction.Body, "$function$;")
 
@@ -496,5 +548,5 @@ func quoteSignature(s string) (signature string, err error) {
 		return fmt.Sprintf("%s.%s(%s)", pq.QuoteIdentifier(schemaName), pq.QuoteIdentifier(name), args), nil
 	}
 
-	return "", fmt.Errorf("Incorrect signature format \"%s\". The expected format is schema.function_name(arguments)", s)
+	return "", fmt.Errorf("incorrect signature format \"%s\". The expected format is schema.function_name(arguments)", s)
 }
